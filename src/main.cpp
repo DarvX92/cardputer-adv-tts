@@ -2,8 +2,8 @@
 #include <AudioOutput.h>
 #include <ESP8266SAM.h>
 
-// Custom audio output bridge: routes ESP8266SAM PCM straight to M5.Speaker
-// (works on both classic Cardputer and Cardputer-ADV ES8311 codec).
+// Bridge audio: invia il PCM di ESP8266SAM direttamente a M5.Speaker
+// (compatibile con il codec ES8311 del Cardputer-ADV).
 class AudioOutputM5Speaker : public AudioOutput {
  public:
   AudioOutputM5Speaker(m5::Speaker_Class* m5sound, uint8_t virtual_ch = 0)
@@ -88,7 +88,7 @@ static const VoicePreset VOICES[] = {
 };
 static constexpr size_t NUM_VOICES = sizeof(VOICES) / sizeof(VOICES[0]);
 
-static constexpr size_t MAX_INPUT_LEN = 95; // 5 lines x 19 chars on 240x135 display
+static constexpr size_t MAX_INPUT_LEN = 95; // 5 righe x 19 caratteri su 240x135
 static constexpr uint16_t COLOR_HEADER = 0x096B;
 
 AudioOutputM5Speaker speakerOut(&M5Cardputer.Speaker, 0);
@@ -98,13 +98,15 @@ String lastText = "ciao";
 bool italianMode = true;
 size_t voiceIdx = 0;
 uint8_t volume = 180;
+uint8_t displayRot = 0; // 0 = orizzontale su questa build Cardputer-ADV (Fn+R per ruotare)
 
 static bool isVowel(char c) {
   return c == 'A' || c == 'E' || c == 'I' || c == 'O' || c == 'U';
 }
 
 static bool isWordBreak(char c) {
-  return c == '\0' || c == ' ' || c == ',' || c == '.' || c == '!' || c == '?';
+  return c == '\0' || c == ' ' || c == '\t' || c == ',' || c == ';' ||
+         c == ':' || c == '-' || c == '.' || c == '!' || c == '?';
 }
 
 static String toUpperClean(const String& raw) {
@@ -120,14 +122,22 @@ static String toUpperClean(const String& raw) {
   return s;
 }
 
-// Simple rule-based converter from Italian text to SAM phoneme codes
+// Convertitore semplice italiano -> fonemi SAM
+// Usa l'apostrofo dopo vocale a fine parola come accento (es. perche', citta', c'e').
 static String italianToSamPhonemes(const String& raw) {
   String s;
   s.reserve(raw.length());
   for (size_t i = 0; i < raw.length(); ++i) {
     char c = raw[i];
-    if (c == '\'') continue; // merge elisions (c'e -> ce, l'amico -> lamico)
     if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+    if (c == '\'') {
+      char prev = (s.length() > 0) ? s[s.length() - 1] : '\0';
+      char nxt = (i + 1 < raw.length()) ? raw[i + 1] : '\0';
+      if (isVowel(prev) && isWordBreak(nxt)) {
+        s += '^'; // segnaposto accento tonico
+      }
+      continue; // elisione (l'amico -> lamico, c'e -> ce)
+    }
     s += c;
   }
 
@@ -162,18 +172,18 @@ static String italianToSamPhonemes(const String& raw) {
       continue;
     }
 
-    // Collapse double consonants, keeping soft cc / gg
+    // Consonanti doppie (mantiene cc / gg dolci)
     if (c == next && !isVowel(c)) {
       if ((c == 'C' || c == 'G') && (next2 == 'E' || next2 == 'I')) {
         out += (c == 'C') ? "TCH" : "DJ";
-        i++; // skip second c/g
+        i++;
         if (next2 == 'I' && i + 2 < n && isVowel(s[i + 2])) i++;
         continue;
       }
       continue;
     }
 
-    // Trigraphs / Digraphs
+    // Trigrammi / Digrammi
     if (c == 'S' && next == 'C') {
       if (next2 == 'H') {
         out += "SK";
@@ -194,13 +204,24 @@ static String italianToSamPhonemes(const String& raw) {
     if (c == 'G' && next == 'L' && next2 == 'I') {
       out += "LIY";
       i += 2;
+      if (i + 1 < n && s[i + 1] == '^') {
+        out += '4';
+        i++;
+      }
       continue;
     }
 
     if (c == 'G' && next == 'N') {
       out += "NIY";
-      if (next2 == 'I') i += 2;
-      else i++;
+      if (next2 == 'I') {
+        i += 2;
+        if (i + 1 < n && s[i + 1] == '^') {
+          out += '4';
+          i++;
+        }
+      } else {
+        i++;
+      }
       continue;
     }
 
@@ -222,7 +243,7 @@ static String italianToSamPhonemes(const String& raw) {
       continue;
     }
 
-    // Soft vs hard C and G
+    // C e G dolci o dure
     if (c == 'C') {
       if (next == 'E' || next == 'I') {
         out += "CH";
@@ -243,19 +264,35 @@ static String italianToSamPhonemes(const String& raw) {
       continue;
     }
 
-    // Single letters
+    // Singole lettere e vocali accentate (^ -> stress 4 in SAM)
     switch (c) {
-      case 'A': out += "AA"; break;
-      case 'E': out += "EH"; break;
-      case 'I': out += "IY"; break;
-      case 'O': out += "OH"; break;
+      case 'A':
+        out += "AA";
+        if (next == '^') { out += '4'; i++; }
+        break;
+      case 'E':
+        out += "EH";
+        if (next == '^') { out += '4'; i++; }
+        break;
+      case 'I':
+        out += "IY";
+        if (next == '^') { out += '4'; i++; }
+        break;
+      case 'O':
+        out += "OH";
+        if (next == '^') { out += '4'; i++; }
+        break;
       case 'U':
-        if ((next == 'A' || next == 'E' || next == 'O') && !isWordBreak(next2)) {
+        if (next == '^') {
+          out += "UW4";
+          i++;
+        } else if ((next == 'A' || next == 'E' || next == 'O') && !isWordBreak(next2)) {
           out += 'W';
         } else {
           out += "UW";
         }
         break;
+      case '^': break;
       case 'H': break;
       case 'Q': out += 'K'; break;
       case 'X': out += "KS"; break;
@@ -277,6 +314,7 @@ static String italianToSamPhonemes(const String& raw) {
 
 static void drawUI(bool speaking) {
   auto& d = M5Cardputer.Display;
+  d.setTextWrap(false);
   d.fillScreen(TFT_BLACK);
 
   // Header
@@ -291,8 +329,8 @@ static void drawUI(bool speaking) {
   d.setCursor(192, 7);
   d.print(speaking ? "PARLO" : "PRONTO");
 
-  // Input box (19 chars x 5 lines at textSize 2)
-  d.drawRect(2, 25, 236, 84, speaking ? TFT_ORANGE : TFT_DARKGREY);
+  // Box testo (19 caratteri x 5 righe a textSize 2)
+  d.drawRect(2, 24, 236, 86, speaking ? TFT_ORANGE : TFT_DARKGREY);
   d.setTextSize(2);
   d.setTextColor(TFT_GREENYELLOW, TFT_BLACK);
 
@@ -309,17 +347,17 @@ static void drawUI(bool speaking) {
     if (start >= withCursor.length()) break;
     size_t end = start + COLS;
     if (end > withCursor.length()) end = withCursor.length();
-    d.setCursor(6, 28 + (int)(row * 16));
+    d.setCursor(6, 27 + (int)(row * 16));
     d.print(withCursor.substring(start, end));
   }
 
-  // Footer hints
+  // Footer (max 38 caratteri per riga su 240px)
   d.setTextSize(1);
   d.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
   d.setCursor(4, 113);
-  d.print("Enter:Parla Tab:IT/EN Fn+Del:Pulisci");
+  d.print("Ent:Parla Tab:IT/EN Bksp:1 Fn+Bk:Tutto");
   d.setCursor(4, 124);
-  d.print("Fn+;/ . :Vol  Fn+,:Voce  (vuoto=rip)");
+  d.print("Fn+;/.:Vol Fn+,:Voce Fn+R:Rot a'=acc");
 }
 
 static void speakText(const String& text) {
@@ -348,7 +386,13 @@ static void speakText(const String& text) {
 void setup() {
   auto cfg = M5.config();
   M5Cardputer.begin(cfg, true);
-  M5Cardputer.Display.setRotation(1);
+  M5Cardputer.Display.setRotation(displayRot);
+  // Salvagente nel caso una versione futura di M5GFX cambi l'offset di rotazione
+  if (M5Cardputer.Display.width() < M5Cardputer.Display.height()) {
+    displayRot = (displayRot + 1) & 3;
+    M5Cardputer.Display.setRotation(displayRot);
+  }
+  M5Cardputer.Display.setTextWrap(false);
   M5Cardputer.Speaker.begin();
   M5Cardputer.Speaker.setVolume(volume);
   drawUI(false);
@@ -357,60 +401,80 @@ void setup() {
 void loop() {
   M5Cardputer.update();
 
-  if (M5Cardputer.Keyboard.isChange() && M5Cardputer.Keyboard.isPressed()) {
+  if (M5Cardputer.Keyboard.isChange()) {
     auto status = M5Cardputer.Keyboard.keysState();
-    bool needRedraw = false;
 
-    if (status.fn) {
-      if (status.del) {
-        inputText = "";
-        needRedraw = true;
-      }
-      for (auto c : status.word) {
-        if (c == ';') {
-          volume = (volume <= 235) ? (uint8_t)(volume + 20) : 255;
-          M5Cardputer.Speaker.setVolume(volume);
-          needRedraw = true;
-        } else if (c == '.') {
-          volume = (volume >= 40) ? (uint8_t)(volume - 20) : 20;
-          M5Cardputer.Speaker.setVolume(volume);
-          needRedraw = true;
-        } else if (c == ',') {
-          voiceIdx = (voiceIdx + 1) % NUM_VOICES;
-          needRedraw = true;
-        }
-      }
-    } else {
-      if (status.tab) {
-        italianMode = !italianMode;
-        needRedraw = true;
-      }
-      if (status.del && inputText.length() > 0) {
-        inputText.remove(inputText.length() - 1);
-        needRedraw = true;
-      }
-      for (auto c : status.word) {
-        if (c >= 32 && c <= 126 && inputText.length() < MAX_INPUT_LEN) {
-          inputText += c;
-          needRedraw = true;
-        }
-      }
-      if (status.enter) {
-        if (inputText.length() > 0) {
-          lastText = inputText;
-          String toSay = inputText;
-          inputText = "";
-          speakText(toSay);
-          return;
-        } else if (lastText.length() > 0) {
-          speakText(lastText);
-          return;
-        }
-      }
+    // Intercetta Backspace/Delete da tutte le sorgenti (escluso '*' stampabile)
+    bool isDel = status.del;
+    for (auto hk : status.hid_keys) {
+      if (hk == 0x2A || hk == 0x4C) isDel = true; // HID Backspace / Delete
+    }
+    for (auto c : status.word) {
+      if (c == '\b' || c == 0x7F) isDel = true;   // ASCII Backspace / DEL
     }
 
-    if (needRedraw) {
-      drawUI(false);
+    bool anyKey = M5Cardputer.Keyboard.isPressed() ||
+                  isDel || status.enter || status.tab ||
+                  !status.word.empty() || !status.hid_keys.empty();
+
+    if (anyKey) {
+      bool needRedraw = false;
+
+      if (status.fn) {
+        if (isDel) {
+          inputText = "";
+          needRedraw = true;
+        }
+        for (auto c : status.word) {
+          if (c == ';') {
+            volume = (volume <= 235) ? (uint8_t)(volume + 20) : 255;
+            M5Cardputer.Speaker.setVolume(volume);
+            needRedraw = true;
+          } else if (c == '.') {
+            volume = (volume >= 40) ? (uint8_t)(volume - 20) : 20;
+            M5Cardputer.Speaker.setVolume(volume);
+            needRedraw = true;
+          } else if (c == ',') {
+            voiceIdx = (voiceIdx + 1) % NUM_VOICES;
+            needRedraw = true;
+          } else if (c == 'r' || c == 'R') {
+            displayRot = (displayRot + 1) & 3;
+            M5Cardputer.Display.setRotation(displayRot);
+            needRedraw = true;
+          }
+        }
+      } else {
+        if (status.tab) {
+          italianMode = !italianMode;
+          needRedraw = true;
+        }
+        if (isDel && inputText.length() > 0) {
+          inputText.remove(inputText.length() - 1);
+          needRedraw = true;
+        }
+        for (auto c : status.word) {
+          if (c >= 32 && c <= 126 && inputText.length() < MAX_INPUT_LEN) {
+            inputText += c;
+            needRedraw = true;
+          }
+        }
+        if (status.enter) {
+          if (inputText.length() > 0) {
+            lastText = inputText;
+            String toSay = inputText;
+            inputText = "";
+            speakText(toSay);
+            return;
+          } else if (lastText.length() > 0) {
+            speakText(lastText);
+            return;
+          }
+        }
+      }
+
+      if (needRedraw) {
+        drawUI(false);
+      }
     }
   }
 
